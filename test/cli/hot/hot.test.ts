@@ -429,6 +429,118 @@ it(
 );
 
 it(
+  "atomic-writing one imported file does not corrupt kqueue udata of other watched files",
+  async () => {
+    // Hypothesis under test: on macOS, the watcher's eviction path does
+    // MultiArrayList.swapRemove(index), which moves the last watchlist entry
+    // into the evicted slot. The moved entry's kqueue registration still has
+    // `udata = its_old_index` — the registration is never rewritten. So
+    // events for the moved file index the WRONG watchlist slot in
+    // onFileUpdate, and the moved file's real changes are either mis-routed
+    // or (if the old index is now past the end of the watchlist) lost.
+    //
+    // This test stresses that exact path: three imported files, rewrite one
+    // to force an eviction+swap, then rewrite a DIFFERENT one and check that
+    // its live-binding export actually updates.
+
+    const dir = tmpdirSync();
+    // Each import re-evaluates on atomic rewrite → updated export → next
+    // read via live-binding in the entry's setInterval sees the new value.
+    const entry = join(dir, "entry.js");
+    const aFile = join(dir, "a.js");
+    const bFile = join(dir, "b.js");
+    const cFile = join(dir, "c.js");
+
+    writeFileSync(aFile, `export function a() { return "a-0"; }\n`);
+    writeFileSync(bFile, `export function b() { return "b-0"; }\n`);
+    writeFileSync(cFile, `export function c() { return "c-0"; }\n`);
+    writeFileSync(
+      entry,
+      `import { a } from "./a.js";\n` +
+        `import { b } from "./b.js";\n` +
+        `import { c } from "./c.js";\n` +
+        // Quiet keep-alive. Print on a fast interval; each printed triple is
+        // the current live-binding values.
+        `setInterval(() => { process.stdout.write("[tick] " + a() + " " + b() + " " + c() + "\\n"); }, 50);\n`,
+    );
+
+    function atomicWrite(path: string, content: string) {
+      const tmpPath = path + ".atomic";
+      writeFileSync(tmpPath, content);
+      renameSync(tmpPath, path); // POSIX atomic replace → new inode at same path
+    }
+
+    await using runner = spawn({
+      cmd: [bunExe(), "--hot", "run", entry],
+      env: bunEnv,
+      cwd: dir,
+      stdout: "pipe",
+      stderr: "pipe",
+      stdin: "ignore",
+    });
+
+    // Wait for a specific "[tick] a-X b-Y c-Z" line. Returns once observed
+    // or times out after `budgetMs`.
+    const decoder = new TextDecoder();
+    let buffered = "";
+    const reader = runner.stdout.getReader();
+
+    async function waitForTriple(expected: { a: string; b: string; c: string }, budgetMs: number) {
+      const want = `[tick] ${expected.a} ${expected.b} ${expected.c}`;
+      const deadline = Date.now() + budgetMs;
+      while (Date.now() < deadline) {
+        if (buffered.includes(want)) return true;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        const readPromise = reader.read();
+        const timer = new Promise<{ done: true; value: undefined }>(r =>
+          setTimeout(() => r({ done: true, value: undefined }), remaining),
+        );
+        const res = (await Promise.race([readPromise, timer])) as any;
+        if (res?.value) buffered += decoder.decode(res.value);
+        if (res?.done) break;
+      }
+      return false;
+    }
+
+    // Wait for initial baseline tick.
+    expect(await waitForTriple({ a: "a-0", b: "b-0", c: "c-0" }, 5_000)).toBe(true);
+
+    // Step 1: atomic-write a.js. Forces eviction (NOTE_DELETE on old inode
+    // of a.js) → swapRemove in the watchlist → some other entry (b.js or
+    // c.js or a watched dir) gets moved into a.js's former slot with stale
+    // udata. Re-import of a.js adds a fresh entry at the end.
+    atomicWrite(aFile, `export function a() { return "a-1"; }\n`);
+
+    // Live binding for a should reflect the new value. This half generally
+    // works in today's Bun — we're building state so the NEXT write is the
+    // interesting one.
+    expect(await waitForTriple({ a: "a-1", b: "b-0", c: "c-0" }, 5_000)).toBe(true);
+
+    // Step 2: atomic-write c.js. If my hypothesis is correct, c.js was the
+    // entry moved into a.js's old slot by swapRemove, so its kqueue event
+    // fires with a stale udata that addresses the wrong watchlist slot.
+    // Expected symptom under the bug: c() never updates, OR a() spuriously
+    // re-evaluates, OR the process crashes on an out-of-bounds index.
+    atomicWrite(cFile, `export function c() { return "c-1"; }\n`);
+    expect(await waitForTriple({ a: "a-1", b: "b-0", c: "c-1" }, 5_000)).toBe(true);
+
+    // Step 3: atomic-write b.js too, for completeness.
+    atomicWrite(bFile, `export function b() { return "b-1"; }\n`);
+    const observedStep3 = await waitForTriple({ a: "a-1", b: "b-1", c: "c-1" }, 5_000);
+    if (!observedStep3) {
+      // Dump what we did see, so the failure is diagnosable.
+      console.error("STEP 3 FAILED. Last 2000 chars of stdout:");
+      console.error(buffered.slice(-2000));
+    }
+    expect(observedStep3).toBe(true);
+
+    runner.kill();
+  },
+  timeout,
+);
+
+it(
   "should hot reload when a file is renamed() into place",
   async () => {
     const root = hotRunnerRoot + ".tmp.js";

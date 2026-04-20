@@ -294,6 +294,21 @@ pub fn flushEvictions(this: *Watcher) void {
     for (this.evict_list[0..this.evict_list_i]) |item| {
         if (item == last_item or this.watchlist.len <= item) continue;
         this.watchlist.swapRemove(item);
+        if (comptime Environment.isMac) {
+            // swapRemove moved the formerly-last entry into `item`. Its
+            // kqueue registration still has `udata = its_old_index`, but it
+            // now lives at `item`. A subsequent kevent would return the stale
+            // udata and index the wrong watchlist slot in onFileUpdate
+            // (routing the event to the wrong file or past the end of the
+            // list). Re-register with the new udata so EV_ADD replaces the
+            // existing (ident, filter) registration in place.
+            if (item < this.watchlist.len) {
+                const moved_fd = this.watchlist.items(.fd)[item];
+                if (moved_fd.isValid()) {
+                    this.addFileDescriptorToKQueueWithoutChecks(moved_fd, item);
+                }
+            }
+        }
         last_item = item;
     }
 }
